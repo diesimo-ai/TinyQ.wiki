@@ -1,181 +1,163 @@
-# Chapter 2: Quantization Methods (W8A32, W8A16)
+# Chapter 3: Custom Quantized Layers
 
-Welcome back to the TinyQ tutorial! In the [previous chapter](01_quantizer_class_.md), we met the `Quantizer` class, your main tool for making models smaller and faster. We learned that you tell the `Quantizer` *which* model to transform and *how* to transform it using a specific **quantization method**.
+Welcome back! In the [first chapter](01_quantizer_class_.md), we learned about the `Quantizer` class, the tool that kicks off the quantization process. In the [second chapter](02_quantization_methods__w8a32__w8a16__.md), we explored the different recipes, W8A32 and W8A16, that tell the `Quantizer` *how* to quantize.
 
-In this chapter, we'll zoom in on those "how-to" recipes: the specific quantization methods that TinyQ offers, focusing on W8A32 and W8A16.
+Now, let's look at the building blocks that make these quantization methods possible: the **Custom Quantized Layers**.
 
-## Why Different Recipes?
+## The Problem with Standard Layers
 
-Imagine you're trying to pack a huge amount of items into a small box. You can use different techniques:
-*   Maybe you just make some items smaller (like crushing soft things).
-*   Maybe you also pack things more tightly together.
-*   Maybe you use a mix of techniques.
-
-Model quantization is similar. We want to make the model "smaller" (use less memory) and the calculations "faster" (use less computation). We do this by reducing the precision of the numbers the model uses. But there are different ways to decide *which* numbers to reduce and *how* much to reduce them.
-
-TinyQ provides different "recipes" or **quantization methods** that specify exactly how this precision reduction is applied to your model's key components, mainly the numbers stored in the model ([Weight Quantization Math](05_weight_quantization_math_.md)) and the numbers processed during calculations ([Quantized Forward Pass Functions](06_quantized_forward_pass_functions_.md)).
-
-The two main methods TinyQ currently supports are W8A32 and W8A16.
-
-## Method 1: W8A32 (Weights 8-bit, Activations 32-bit)
-
-This is often the first method people try because it offers a good balance between shrinking the model and keeping accuracy.
-
-*   **W8** (Weights 8-bit): The numbers that the model *learns* (its parameters or "weights") are compressed down to 8 bits.
-    *   Original weights are usually stored as 32-bit floating-point numbers (`float32`).
-    *   8-bit numbers (`int8`) take up 4 times less memory (32 bits / 8 bits = 4).
-    *   Storing weights in 8-bit dramatically reduces the model's size.
-    *   TinyQ uses a specific technique called "symmetric per-channel quantization" to do this, which we'll explore in [Weight Quantization Math](05_weight_quantization_math_.md).
-
-*   **A32** (Activations 32-bit): The numbers that flow *through* the model during inference (the intermediate results of calculations, called "activations") are kept at the standard 32-bit floating-point precision (`float32`).
-    *   Keeping activations in `float32` means the actual mathematical operations during the forward pass ([Quantized Forward Pass Functions](06_quantized_forward_pass_functions_.md)) might still involve 32-bit numbers, even though the weights started as 8-bit.
-    *   This method often requires dequantizing the 8-bit weights back to 32-bit just before the calculation happens, but using clever tricks to still get some speedup or memory benefits depending on the hardware.
-
-**Think of W8A32 like this:** You store your dense instruction manual (weights) using shorter words (8-bit), but you still read and process those instructions using your full comprehension abilities (32-bit activation).
-
-## Method 2: W8A16 (Weights 8-bit, Activations 16-bit)
-
-This method aims for even more efficiency by reducing the precision of both weights and activations.
-
-*   **W8** (Weights 8-bit): Just like in W8A32, the model's weights are compressed to 8 bits (`int8`). The goal is the same: reduce storage size.
-    *   The method for quantizing weights to 8-bit can be slightly different than W8A32 (e.g., how scales are calculated), as seen in the `W8A16LinearLayer`'s `quantize` method compared to `linear_q_symmetric_per_channel`.
-
-*   **A16** (Activations 16-bit): The numbers that flow through the model during inference (the "activations") are processed using 16-bit floating-point numbers (`float16` or `bfloat16`, often called "half precision").
-    *   16-bit floating-point numbers use half the memory of 32-bit (`float32`).
-    *   Calculations using 16-bit numbers can be significantly faster on hardware that supports it (like modern GPUs).
-    *   This method typically involves casting the 8-bit weights and the 16-bit input activations to 16-bit for the core multiplication step, keeping the entire computation pipeline in a lower precision.
-
-**Think of W8A16 like this:** You store your instruction manual (weights) using shorter words (8-bit), *and* you read and process those instructions using a slightly simplified form of comprehension (16-bit activation). This might be faster, but occasionally you might miss a tiny detail compared to using full comprehension.
-
-## Comparing W8A32 and W8A16
-
-Here's a simple comparison:
-
-| Feature           | W8A32 (Weights 8-bit, Activations 32-bit) | W8A16 (Weights 8-bit, Activations 16-bit) |
-| :---------------- | :---------------------------------------- | :---------------------------------------- |
-| **Weight Precision** | 8-bit (`int8`)                            | 8-bit (`int8`)                            |
-| **Activation Precision** | 32-bit (`float32`)                        | 16-bit (`float16`/`bfloat16`)             |
-| **Model Size Reduction** | Significant (due to 8-bit weights)      | Significant (due to 8-bit weights)        |
-| **Activation Memory** | Standard (32-bit)                         | Reduced (16-bit)                          |
-| **Potential Speedup** | Depends on hardware; mainly from 8-bit weight handling | Significant (if hardware supports 16-bit math) |
-| **Potential Accuracy Impact** | Generally less impact                     | Potentially more impact                   |
-
-Choosing between them often involves a **trade-off**: W8A32 usually provides a good model size reduction with minimal accuracy loss, while W8A16 offers further memory and speed improvements but might sometimes affect the model's output accuracy more noticeably.
-
-## How TinyQ Uses These Methods
-
-As we saw in Chapter 1, the `Quantizer` class's `quantize()` method takes a `q_method` argument. This is where you tell TinyQ which recipe to use!
-
-You simply pass the string name of the method:
+Think about a typical neural network layer, like `torch.nn.Linear`. This layer is designed to work with standard floating-point numbers, specifically `float32`. Its internal weights are stored as `float32`, and when you give it an input (also usually `float32`), it performs the calculation (`output = input @ weights.T + bias`) using `float32` math.
 
 ```python
-from tinyq import Quantizer
-from utils import load_model
 import torch
+import torch.nn as nn
 
-# ... (load model as shown in Chapter 1) ...
-model, tokenizer = load_model(...) 
+# A standard Linear layer
+linear_layer = nn.Linear(in_features=10, out_features=5)
 
-quantizer = Quantizer(model)
+print(f"Data type of weights: {linear_layer.weight.dtype}")
+print(f"Example input data type: {torch.randn(1, 10).dtype}")
 
-# Option 1: Use the W8A32 method
-print("Quantizing with W8A32...")
-quantized_model_w8a32 = quantizer.quantize(q_method="w8a32")
-print("W8A32 quantization complete.")
-
-# Option 2: Use the W8A16 method
-# To demonstrate, let's re-load the original model or use a copy
-model_for_w8a16, _ = load_model(...) # Load original model again or use a copy
-quantizer_w8a16 = Quantizer(model_for_w8a16) # New quantizer instance
-
-print("\nQuantizing with W8A16...")
-quantized_model_w8a16 = quantizer_w8a16.quantize(q_method="w8a16")
-print("W8A16 quantization complete.")
+# When you do linear_layer(input), the calculation uses float32
 ```
 
-By changing the `q_method` string, you instruct the `Quantizer` to prepare the model according to that specific method's rules.
+```text
+Data type of weights: torch.float32
+Example input data type: torch.float32
+```
 
-## What Happens When You Choose a Method?
+As we learned, quantization aims to use lower precision, like 8-bit integers (`int8`) for weights and maybe 16-bit floats (`float16`/`bfloat16`) for activations. A standard `nn.Linear` layer doesn't know how to store its weights as `int8`, nor does it have a special way to perform calculations mixing `int8` weights with `float32` or `float16` inputs efficiently.
 
-Behind the scenes, the `Quantizer` acts on your choice. Based on the `q_method` string ("w8a32" or "w8a16"), it decides which type of special [Custom Quantized Layers](03_custom_quantized_layers_.md) it will use to replace the standard `nn.Linear` layers in your model.
+So, to make a model quantized, we need layers that *can* handle these lower-precision numbers.
 
-From `tinyq.py` (as seen in Chapter 1):
+## The Solution: Custom Quantized Layers
+
+TinyQ solves this by introducing its own specialized versions of layers that commonly appear in models, particularly `nn.Linear`. These are called **Custom Quantized Layers**.
+
+Instead of modifying the original `nn.Linear` layers, TinyQ replaces them entirely with new modules designed specifically for quantized operations. The two main custom layers corresponding to the quantization methods are:
+
+1.  `W8A32LinearLayer`: For the W8A32 method (8-bit weights, 32-bit activations).
+2.  `W8A16LinearLayer`: For the W8A16 method (8-bit weights, 16-bit activations).
+
+These custom layers are also PyTorch `nn.Module`s, just like `nn.Linear`, meaning they fit seamlessly into your model's structure. However, their internal workings are different.
+
+## Anatomy of a Custom Quantized Layer
+
+Let's look at what makes these layers special by examining their key components:
+
+1.  **Storage for Quantized Weights:** They don't store weights as `float32`. Instead, they use `int8` tensors (`torch.int8`) to hold the compressed weight values. Since `int8` weights by themselves don't represent the original `float32` values directly, they also need to store extra information like **scales** and **zero points** (as discussed in [Weight Quantization Math](05_weight_quantization_math_.md)) to convert the `int8` values back into a usable format during calculation. These tensors are typically registered as `buffers` in PyTorch, meaning they are part of the model's state but aren't updated during training (since quantization is usually applied after training).
+2.  **Storage for Bias:** The bias term is typically kept in full precision (`float32` or the activation precision like `float16`) because it's a relatively small number of values and keeping it in higher precision helps maintain accuracy.
+3.  **A `quantize()` Method:** These layers have a special method, often named `quantize()`, that is called *after* the layer is created. This method takes the *original* `float32` weights (and sometimes bias) from the `nn.Linear` layer it's replacing, performs the [Weight Quantization Math](05_weight_quantization_math_.md) to convert them to `int8`, calculates the necessary scales and zero points, and stores these results in its own buffers.
+4.  **A Custom `forward()` Method:** This is the heart of the layer. Instead of using a standard `torch.matmul` with `float32` numbers, this `forward` method implements a specific calculation ([Quantized Forward Pass Functions](06_quantized_forward_pass_functions_.md)) that knows how to combine the input activation (which might be `float32` or `float16`) with the `int8` weights and scales to produce the output.
+
+## Example: `W8A32LinearLayer` Structure
+
+Let's peek at the basic structure of `W8A32LinearLayer` from `tinyq.py`.
 
 ```python
-# Inside the Quantizer.quantize method in tinyq.py
+# From tinyq.py
 
-def quantize(self, q_method='w8a32', module_not_to_quantize=None):
-    # ... validation and logging ...
+class W8A32LinearLayer(nn.Module):
+    def __init__(self, in_features, out_features, bias=True, dtype=torch.float32):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
 
-    # This line chooses the special layer class!
-    target_class = W8A32LinearLayer if q_method == "w8a32" else W8A16LinearLayer
+        # 1. Storage for Quantized Weights & Scales
+        # int8_weights stores the compressed values
+        self.register_buffer("int8_weights",
+                             torch.randint(low=-128, high=127,
+                                           size=(out_features, in_features),
+                                           dtype=torch.int8))
+        # scales stores the multiplication factor needed for dequantization
+        self.register_buffer("scales",
+                             torch.randn((out_features), dtype=dtype))
+        # Zero points are zero for symmetric quantization (W8A32 uses this)
+        self.register_buffer("zero_points",
+                             torch.zeros((out_features), dtype=dtype))
 
-    # This function does the replacement using the chosen class
-    self.quantized_model = replace_linear_with_target_and_quantize(
-        self.model,
-        target_class, # The chosen class is passed here
-        self.module_name_to_exclude
-    )
+        # 2. Storage for Bias (optional)
+        if bias:
+            self.register_buffer("bias",
+                                 torch.randn((1, out_features), dtype=dtype))
+        else:
+            self.bias = None
 
-    # ... rest of the method ...
-    return self.quantized_model
+    # 3. The quantize method (details in Chapter 5)
+    def quantize(self, weights):
+        # This method takes the original float32 weights...
+        # ... performs the conversion to int8 and calculates scales ...
+        # ... and stores them in self.int8_weights and self.scales.
+        pass # Actual implementation shown in Chapter 5
+
+    # 4. The custom forward method (details in Chapter 6)
+    def forward(self, input):
+        # This method takes the input (float32 for W8A32)...
+        # ... and performs the calculation using int8_weights, scales, and bias.
+        pass # Actual implementation shown in Chapter 6
+
+# W8A16LinearLayer has a similar structure but might store slightly different scales
+# and its forward method expects float16 input.
 ```
 
-This simple `if/else` statement is where the method name dictates the process. If you say `"w8a32"`, the `Quantizer` prepares to use `W8A32LinearLayer`. If you say `"w8a16"`, it prepares to use `W8A16LinearLayer`.
+**Explanation:**
 
-The `replace_linear_with_target_and_quantize` function (which we'll cover in [Model Structure Replacement](04_model_structure_replacement_.md)) then goes through the model, and for each `nn.Linear` layer it finds, it:
+*   The `__init__` method sets up the layer's basic dimensions and creates placeholder tensors for `int8_weights`, `scales`, `zero_points`, and `bias`. `register_buffer` is key here – it tells PyTorch these tensors should be saved and loaded with the model's state, but are not parameters to be optimized by an optimizer.
+*   The `quantize` method (which we will detail in [Chapter 5: Weight Quantization Math](05_weight_quantization_math_.md)) is where the original `float32` weights are processed and converted into the `int8_weights` and `scales` that the layer will use.
+*   The `forward` method (detailed in [Chapter 6: Quantized Forward Pass Functions](06_quantized_forward_pass_functions_.md)) defines *how* the layer performs the actual matrix multiplication and adds the bias using its stored quantized weights and the input activation.
 
-1.  Creates an instance of the `target_class` (either `W8A32LinearLayer` or `W8A16LinearLayer`).
-2.  Uses that new layer's specific `quantize()` method to convert the original layer's `float32` weights into the new 8-bit format and calculate necessary scales ([Weight Quantization Math](05_weight_quantization_math_.md)).
-3.  Places the new, special layer into the model's structure.
+Notice that the `quantize` and `forward` methods are placeholders in this structural view – their implementation details are crucial and covered in later chapters. But the *existence* of these methods is what defines a custom quantized layer in TinyQ.
 
-The method name ultimately controls which special layer type is used, and that layer type determines the exact [Weight Quantization Math](05_weight_quantization_math_.md) (within its `quantize` method) and the [Quantized Forward Pass Functions](06_quantized_forward_pass_functions_.md) (within its `forward` method) that will be used.
+## How the Quantizer Uses Custom Layers
 
-Here's a simplified flow diagram showing the `Quantizer` reacting to your chosen method:
+Now that we know what these custom layers are, let's revisit how the `Quantizer` from [Chapter 1](01_quantizer_class_.md) uses them.
+
+When you call `quantizer.quantize(q_method="w8a32")` (or "w8a16"), the `Quantizer` does the following:
+
+1.  **Selects the Target Class:** Based on `"w8a32"`, it knows it needs `W8A32LinearLayer`. If it was `"w8a16"`, it would select `W8A16LinearLayer`.
+2.  **Finds `nn.Linear` Layers:** It traverses your original model's structure, looking for every `nn.Linear` layer.
+3.  **Creates a New Custom Layer:** For each `nn.Linear` layer it finds, it creates a *new* instance of the selected custom layer class (`W8A32LinearLayer` in our example), using the same `in_features`, `out_features`, and `bias` setting as the original `nn.Linear` layer.
+4.  **Quantizes and Copies Data:** It takes the `float32` weights and bias from the *original* `nn.Linear` layer and passes the weights to the *new* custom layer's `quantize()` method. This method performs the quantization and stores the `int8_weights`, `scales`, etc., inside the new layer. The original bias is often copied directly to the new layer's bias buffer.
+5.  **Replaces the Layer:** It then replaces the original `nn.Linear` layer in the model's structure with the newly created and quantized custom layer.
+
+This process is orchestrated by the `replace_linear_with_target_and_quantize` function within `tinyq.py`, which we will dive into in [Chapter 4: Model Structure Replacement](04_model_structure_replacement_.md).
+
+Here's a simplified diagram of this replacement for one layer:
 
 ```mermaid
 sequenceDiagram
-    participant User as User Code
     participant Quantizer as tinyq.Quantizer
-    participant ReplaceFunc as replace_linear_with_target_and_quantize
-    participant LinearLayer as nn.Linear Layer
-    participant W8A32Layer as W8A32LinearLayer
-    participant W8A16Layer as W8A16LinearLayer
+    participant ReplaceFunc as replace_linear...
+    participant OriginalLinear as nn.Linear Layer
+    participant CustomLayer as W8A32LinearLayer<br/>or W8A16LinearLayer
 
-    User->Quantizer: quantize(model, q_method="w8a32")
-    Quantizer->Quantizer: Check q_method value
-    Quantizer->Quantizer: Set target_class = W8A32LinearLayer
-    Quantizer->ReplaceFunc: Start replacing layers<br/>using W8A32LinearLayer
-    Note over ReplaceFunc: Traverse model, find LinearLayers
-    ReplaceFunc->LinearLayer: Get weights/bias
-    ReplaceFunc->W8A32Layer: Create instance
-    ReplaceFunc->W8A32Layer: Call quantize() on weights
-    ReplaceFunc->ReplaceFunc: Replace LinearLayer with W8A32Layer
-    ReplaceFunc-->Quantizer: Finished replacement
-    Quantizer-->User: Return quantized model (W8A32)
-
-    rect rgba(0, 0, 255, .1)
-    Note over User: Later...
-    User->Quantizer: quantize(model, q_method="w8a16")
-    Quantizer->Quantizer: Check q_method value
-    Quantizer->Quantizer: Set target_class = W8A16LinearLayer
-    Quantizer->ReplaceFunc: Start replacing layers<br/>using W8A16LinearLayer
-    Note over ReplaceFunc: Traverse model, find LinearLayers
-    ReplaceFunc->LinearLayer: Get weights/bias
-    ReplaceFunc->W8A16Layer: Create instance
-    ReplaceFunc->W8A16Layer: Call quantize() on weights
-    ReplaceFunc->ReplaceFunc: Replace LinearLayer with W8A16Layer
-    ReplaceFunc-->Quantizer: Finished replacement
-    end
-    Quantizer-->User: Return quantized model (W8A16)
+    Quantizer->ReplaceFunc: Start replacement process<br/>(using CustomLayer class)
+    ReplaceFunc->ReplaceFunc: Traverse model structure
+    ReplaceFunc->OriginalLinear: Find an nn.Linear layer
+    ReplaceFunc->OriginalLinear: Get weights & bias
+    ReplaceFunc->CustomLayer: Create instance(in_features, out_features, ...)
+    ReplaceFunc->CustomLayer: Call quantize(original_weights)
+    Note over CustomLayer: CustomLayer calculates<br/>int8_weights, scales, etc.
+    ReplaceFunc->CustomLayer: Copy original_bias (if exists)
+    ReplaceFunc->ReplaceFunc: Replace OriginalLinear<br/>with CustomLayer in model
+    ReplaceFunc-->Quantizer: Continue/Finished
 ```
+
+By replacing the standard layers with these custom ones, the model is transformed. When you later run inference on the quantized model, the computation for these replaced layers will use the custom `forward` method, which is designed for efficiency with lower precision numbers.
 
 ## Conclusion
 
-TinyQ's W8A32 and W8A16 methods are specific strategies for reducing the precision of your model's numbers. W8A32 focuses on quantizing weights to 8 bits while keeping activations at 32 bits, offering good size reduction and generally preserving accuracy. W8A16 quantizes weights to 8 bits and also reduces activations to 16 bits, potentially offering greater speed and memory savings, though with a higher chance of accuracy impact.
+Custom quantized layers like `W8A32LinearLayer` and `W8A16LinearLayer` are fundamental to TinyQ. They serve as the specialized building blocks that replace the standard `nn.Linear` layers in your model.
 
-You choose the method by simply passing `"w8a32"` or `"w8a16"` to the `Quantizer`'s `quantize()` method. TinyQ then uses this choice to select the appropriate internal components, primarily the specialized [Custom Quantized Layers](03_custom_quantized_layers_.md) that handle the lower precision numbers and calculations.
+These custom layers are unique because they:
+*   Store weights in a compressed format (`int8`) along with necessary scaling information.
+*   Have a dedicated `quantize()` method to convert original `float32` weights to their internal low-precision format.
+*   Implement a custom `forward()` method designed to perform calculations efficiently using the low-precision weights and the specified activation precision (32-bit or 16-bit).
 
-In the next chapter, we'll look closely at these [Custom Quantized Layers](03_custom_quantized_layers_.md) and see how they are defined to work with these lower-precision numbers.
+The `Quantizer` uses your chosen method (W8A32 or W8A16) to select the appropriate custom layer class and orchestrates the replacement of all `nn.Linear` layers in your model with instances of that class, calling the `quantize()` method on each new layer.
 
-[Next Chapter: Custom Quantized Layers](03_custom_quantized_layers_.md)
+Understanding these custom layers is key to seeing how quantization goes from a concept (reducing precision) to a practical implementation (specialized modules).
+
+In the next chapter, we'll delve into the `replace_linear_with_target_and_quantize` function and see exactly *how* TinyQ traverses the model structure and performs this layer replacement automatically.
+
+[Next Chapter: Model Structure Replacement](04_model_structure_replacement_.md)
